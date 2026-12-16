@@ -129,17 +129,18 @@ function Accounts({ supabase, accounts, setAccounts, missing, setToast }) {
     setAccounts((prev) => prev.filter((x) => x.id !== id));
   }
 
-  const groups = [['asset', 'Lo que tengo'], ['debt', 'Lo que debo'], ['goal', 'Metas de ahorro']];
+  const groups = [['asset', 'Lo que tengo'], ['owed', 'Plata que me deben'], ['debt', 'Lo que yo debo'], ['goal', 'Metas de ahorro']];
 
   return (
     <>
       <h2>Patrimonio</h2>
       {missing && <div className="card small">Falta correr <b>schema_005.sql</b> en Supabase para guardar esto.</div>}
       <div className="card">
-        <div className="muted small">Patrimonio neto (tengo menos debo)</div>
+        <div className="muted small">Patrimonio neto (tengo + me deben - debo)</div>
         <div className="level"><span className="num" style={{ fontSize: 40, color: nw.net < 0 ? 'var(--bad)' : 'var(--gold)' }}>{formatClp(nw.net)}</span></div>
         <div className="grid2" style={{ marginTop: 10 }}>
           <div><div className="muted small">Tengo</div><b>{formatClp(nw.assets)}</b></div>
+          <div><div className="muted small">Me deben</div><b>{formatClp(nw.owed)}</b></div>
           <div><div className="muted small">Debo</div><b>{formatClp(nw.debts)}</b></div>
         </div>
       </div>
@@ -171,7 +172,7 @@ function Accounts({ supabase, accounts, setAccounts, missing, setToast }) {
             <button key={k} className={`chip${kind === k ? ' on' : ''}`} onClick={() => setKind(k)}>{t}</button>
           ))}
         </div>
-        <input id="accname" className="field" placeholder={kind === 'debt' ? 'A quién le debes' : kind === 'goal' ? 'Nombre de la meta' : 'Dónde está (efectivo, banco…)'} value={name} onChange={(e) => setName(e.target.value)} />
+        <input id="accname" className="field" placeholder={kind === 'debt' ? 'A quién le debes' : kind === 'owed' ? 'Quién te debe' : kind === 'goal' ? 'Nombre de la meta' : 'Dónde está (efectivo, banco…)'} value={name} onChange={(e) => setName(e.target.value)} />
         <input id="accamount" className="field" inputMode="numeric" placeholder={kind === 'goal' ? 'Cuánto llevas' : 'Monto en CLP'} value={amount} onChange={(e) => setAmount(e.target.value)} />
         {kind === 'goal' && <input id="acctarget" className="field" inputMode="numeric" placeholder="Monto objetivo" value={target} onChange={(e) => setTarget(e.target.value)} />}
         <button className="btn" disabled={busy || !name.trim()} onClick={add}>Agregar</button>

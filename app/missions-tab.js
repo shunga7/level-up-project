@@ -4,15 +4,17 @@ import { useMemo, useState } from 'react';
 import { CATEGORIES, weekStart } from '../lib/xp';
 import { achievementList, currentStreak, missionList, SAD_THRESHOLD } from '../lib/missions';
 import { seedRows } from '../lib/chains';
+import { isSkillTask } from '../lib/skills';
+import { useTaskToggle } from './task-actions';
 
 export default function MissionsTab({
-  supabase, logs, tasks, setTasks, reviews, setReviews, insertLog, undo, setToast, today, lowEnergy,
+  supabase, logs, tasks, setTasks, reviews, setReviews, insertLog, undo, setToast, today, lowEnergy, focus,
 }) {
   const ws = weekStart(today);
   const review = reviews.find((r) => r.week_start === ws);
   const heavyWeek = review && review.satisfaction <= SAD_THRESHOLD;
 
-  const missions = useMemo(() => missionList(logs, today), [logs, today]);
+  const missions = useMemo(() => missionList(logs, today, focus), [logs, today, focus]);
   const achievements = useMemo(() => achievementList(logs, today), [logs, today]);
   const streak = useMemo(() => currentStreak(logs, today), [logs, today]);
 
@@ -80,15 +82,18 @@ function Chains({ supabase, tasks, setTasks, insertLog, undo, setToast, today })
   const [busy, setBusy] = useState(false);
   const [boss, setBoss] = useState(false);
 
+  const { toggle, busy: toggling } = useTaskToggle({ supabase, setTasks, insertLog, undo, setToast, today });
+  const mine = useMemo(() => tasks.filter((t) => !isSkillTask(t)), [tasks]);
+
   const chains = useMemo(() => {
     const map = new Map();
-    tasks.forEach((t) => {
+    mine.forEach((t) => {
       if (!map.has(t.chain_key)) map.set(t.chain_key, { key: t.chain_key, label: t.chain_label, category: t.category, items: [] });
       map.get(t.chain_key).items.push(t);
     });
     map.forEach((c) => c.items.sort((a, b) => a.position - b.position));
     return [...map.values()];
-  }, [tasks]);
+  }, [mine]);
 
   async function seed() {
     setBusy(true);
@@ -103,7 +108,7 @@ function Chains({ supabase, tasks, setTasks, insertLog, undo, setToast, today })
     if (!t) return;
     setBusy(true);
     const key = boss ? 'boss' : 'sueltas';
-    const pos = tasks.filter((x) => x.chain_key === key).length;
+    const pos = mine.filter((x) => x.chain_key === key).length;
     const { data, error } = await supabase.from('tasks').insert({
       chain_key: key, chain_label: boss ? 'Bosses' : 'Tareas sueltas', category: cat, position: pos, title: t, xp: boss ? 250 : 20,
     }).select().single();
@@ -113,35 +118,10 @@ function Chains({ supabase, tasks, setTasks, insertLog, undo, setToast, today })
     setTitle('');
   }
 
-  async function toggle(t) {
-    setBusy(true);
-    if (!t.done_at) {
-      let logId = null;
-      if (t.xp > 0) {
-        const log = await insertLog({
-          activity_key: `task:${t.id}`, activity_label: t.title, category: t.category,
-          xp_base: t.xp, xp_awarded: t.xp, formula: `Tarea de cadena: ${t.xp} XP`, note: null, occurred_on: today,
-        }, `+${t.xp} XP · ${t.title}`);
-        if (!log) { setBusy(false); return; }
-        logId = log.id;
-      }
-      const stamp = new Date().toISOString();
-      const { error } = await supabase.from('tasks').update({ done_at: stamp, log_id: logId }).eq('id', t.id);
-      if (error) setToast({ msg: `No se guardó: ${error.message}`, err: true });
-      else setTasks((prev) => prev.map((x) => (x.id === t.id ? { ...x, done_at: stamp, log_id: logId } : x)));
-    } else {
-      if (t.log_id) await undo(t.log_id);
-      const { error } = await supabase.from('tasks').update({ done_at: null, log_id: null }).eq('id', t.id);
-      if (error) setToast({ msg: `No se guardó: ${error.message}`, err: true });
-      else setTasks((prev) => prev.map((x) => (x.id === t.id ? { ...x, done_at: null, log_id: null } : x)));
-    }
-    setBusy(false);
-  }
-
   return (
     <>
       <h2>Cadenas</h2>
-      {tasks.length === 0 && (
+      {mine.length === 0 && (
         <div className="card stack">
           <span className="muted small">Cadenas de una sola vez: licencia de conducir, pelo y look, primer trabajo y preparativos de Ball State. Los pasos son una propuesta y puedes agregar tareas propias.</span>
           <button className="btn" disabled={busy} onClick={seed}>Cargar cadenas iniciales</button>
@@ -159,7 +139,7 @@ function Chains({ supabase, tasks, setTasks, insertLog, undo, setToast, today })
               <div className="bar" style={{ margin: '8px 0' }}><i style={{ width: `${(done / c.items.length) * 100}%`, background: 'var(--c)' }} /></div>
               {c.items.map((t) => (
                 <label key={t.id} className="row" style={{ padding: '7px 0', opacity: t.done_at ? 0.55 : 1 }}>
-                  <input type="checkbox" checked={!!t.done_at} disabled={busy} onChange={() => toggle(t)} style={{ width: 20, height: 20 }} />
+                  <input type="checkbox" checked={!!t.done_at} disabled={busy || toggling} onChange={() => toggle(t)} style={{ width: 20, height: 20 }} />
                   <span style={{ flex: 1, textDecoration: t.done_at ? 'line-through' : 'none' }}>{t.title}</span>
                   {t.xp > 0 && <span className="muted small">+{t.xp}</span>}
                 </label>
@@ -168,7 +148,7 @@ function Chains({ supabase, tasks, setTasks, insertLog, undo, setToast, today })
           );
         })}
       </div>
-      {tasks.length > 0 && (
+      {mine.length > 0 && (
         <div className="card stack" style={{ marginTop: 10 }}>
           <input id="loose" className="field" placeholder="Nueva tarea suelta" value={title} onChange={(e) => setTitle(e.target.value)} />
           <div className="chips">

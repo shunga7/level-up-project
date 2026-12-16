@@ -5,7 +5,8 @@ import { getSupabase } from '../lib/supabase';
 import MissionsTab from './missions-tab';
 import MoneyTab from './money-tab';
 import { matchActivity } from '../lib/match';
-import { categoryStats, seasonSummary } from '../lib/stats';
+import { categoryStats, seasonProgress, seasonSummary, titleForLevel } from '../lib/stats';
+import CategoryPanels from './panels';
 import { currentStreak } from '../lib/missions';
 import {
   ACTIVITIES, CATEGORIES, CUSTOM_LEVELS, FOCUS, activeLogs, categoryTotals, computeAward,
@@ -85,12 +86,22 @@ export default function Page() {
   const [settingsSynced, setSettingsSynced] = useState(true);
   const [catView, setCatView] = useState(null);
   const settingsRef = useRef({});
+  const [settings, setSettings] = useState({});
+  const [entries, setEntries] = useState([]);
+  const [entriesMissing, setEntriesMissing] = useState(false);
 
-  const activities = useMemo(() => ACTIVITIES.map((a) => ({ ...a, xp: xpOverrides[a.key] ?? a.xp })), [xpOverrides]);
+  const focus = settings.focus && settings.focus.length ? settings.focus : FOCUS;
+  const activities = useMemo(
+    () => [...ACTIVITIES, ...(settings.custom || [])]
+      .filter((a) => !(settings.hidden || []).includes(a.key))
+      .map((a) => ({ ...a, xp: xpOverrides[a.key] ?? a.xp })),
+    [xpOverrides, settings.custom, settings.hidden],
+  );
 
   // Guarda los ajustes en Supabase (sincroniza entre dispositivos) y en el teléfono.
   async function persistSettings(patch) {
     settingsRef.current = { ...settingsRef.current, ...patch };
+    setSettings(settingsRef.current);
     try { window.localStorage.setItem('lvl_settings', JSON.stringify(settingsRef.current)); } catch {}
     if (!supabase) return;
     const { error } = await supabase.from('settings').upsert({ data: settingsRef.current, updated_at: new Date().toISOString() }, { onConflict: 'user_id' });
@@ -107,6 +118,7 @@ export default function Page() {
 
   function applySettings(d) {
     settingsRef.current = d;
+    setSettings(d);
     if (d.departure) setDepartureState(d.departure);
     setLowEnergy(!!d.low);
     setXpOverrides(d.xp || {});
@@ -149,6 +161,8 @@ export default function Page() {
     else if (st.data) { applySettings(st.data.data || {}); setSettingsSynced(true); }
     const ac = await supabase.from('accounts').select('*').order('created_at', { ascending: true }).range(0, 499);
     if (ac.error) setAccountsMissing(true); else { setAccounts(ac.data); setAccountsMissing(false); }
+    const en = await supabase.from('entries').select('*').order('occurred_on', { ascending: false }).order('created_at', { ascending: false }).range(0, 4999);
+    if (en.error) setEntriesMissing(true); else { setEntries(en.data); setEntriesMissing(false); }
     const m = await supabase.from('money').select('*').order('occurred_on', { ascending: false }).range(0, 1999);
     if (m.error) setMoneyMissing(true); else { setMoney(m.data); setMoneyMissing(false); }
   }, [supabase]);
@@ -208,6 +222,23 @@ export default function Page() {
     return () => window.removeEventListener('online', flushQueue);
   }, [session, flushQueue]);
 
+  async function addEntry(type, data) {
+    const { data: row, error } = await supabase.from('entries').insert({ type, data, occurred_on: today }).select().single();
+    if (error) { setToast({ msg: `No se guardó: ${error.message}`, err: true }); return null; }
+    setEntries((prev) => [row, ...prev]);
+    return row;
+  }
+  async function updateEntry(id, data) {
+    const { error } = await supabase.from('entries').update({ data }).eq('id', id);
+    if (error) { setToast({ msg: `No se guardó: ${error.message}`, err: true }); return; }
+    setEntries((prev) => prev.map((e) => (e.id === id ? { ...e, data } : e)));
+  }
+  async function removeEntry(id) {
+    const { error } = await supabase.from('entries').delete().eq('id', id);
+    if (error) { setToast({ msg: `No se pudo borrar: ${error.message}`, err: true }); return; }
+    setEntries((prev) => prev.filter((e) => e.id !== id));
+  }
+
   async function save(activity, award, note, label) {
     setBusy(true);
     const row = {
@@ -235,6 +266,12 @@ export default function Page() {
     save(activity, award, opts.note, opts.label);
   }
 
+  // Registra una actividad por su clave (lo usan las páginas de categoría).
+  function logActivity(key, opts = {}) {
+    const act = activities.find((a) => a.key === key) || ACTIVITIES.find((a) => a.key === key);
+    if (act) log(act, opts);
+  }
+
   async function undo(id) {
     const stamp = new Date().toISOString();
     if (readQueue().some((r) => r.id === id)) { // aún no subido: se descarta del teléfono
@@ -256,13 +293,17 @@ export default function Page() {
   return (
     <>
       <main className="app">
-        {tab === 'home' && (catView ? <CategoryDetail cat={catView} logs={logs} today={today} onBack={() => setCatView(null)} />
-          : <Home logs={logs} totals={totals} lvl={lvl} todayXp={todayXp} departure={departure} today={today} loaded={loaded} onOpen={setCatView} />)}
+        {tab === 'home' && (catView ? <CategoryDetail cat={catView} logs={logs} today={today} onBack={() => setCatView(null)}
+            ctx={{
+              supabase, entries, addEntry, updateEntry, removeEntry, entriesMissing, logs, tasks, setTasks, settings, saveSetting: persistSettings,
+              insertLog, undo, logActivity, setToast, today, money, accounts, reviews, rankIndex: rankForXp(totals[catView]).index,
+            }} />
+          : <Home logs={logs} totals={totals} lvl={lvl} todayXp={todayXp} departure={departure} today={today} loaded={loaded} onOpen={setCatView} focus={focus} seasonStart={settings.seasonStart || '2026-12-15'} />)}
         {tab === 'log' && <LogTab activities={activities} lowEnergy={lowEnergy} log={log} busy={busy} dateOn={dateOn} setDateOn={setDateOn} today={today} />}
         {tab === 'mis' && (
           <MissionsTab
             supabase={supabase} logs={logs} tasks={tasks} setTasks={setTasks} reviews={reviews} setReviews={setReviews}
-            insertLog={insertLog} undo={undo} setToast={setToast} today={today} lowEnergy={lowEnergy}
+            insertLog={insertLog} undo={undo} setToast={setToast} today={today} lowEnergy={lowEnergy} focus={focus}
           />
         )}
         {tab === 'money' && <MoneyTab accounts={accounts} setAccounts={setAccounts} accountsMissing={accountsMissing} onGoal={(n) => persistSettings({ goal: n })} supabase={supabase} money={money} setMoney={setMoney} setToast={setToast} today={today} tableMissing={moneyMissing} />}
@@ -274,14 +315,15 @@ export default function Page() {
           </div>
         )}
         {tab === 'more' && more === 'hist' && <History logs={logs} undo={undo} />}
-        {tab === 'more' && more === 'season' && <Season logs={logs} reviews={reviews} departure={departure} today={today} />}
+        {tab === 'more' && more === 'season' && <Season logs={logs} tasks={tasks} reviews={reviews} departure={departure} today={today} seasonStart={settings.seasonStart || '2026-12-15'} />}
         {tab === 'more' && more === 'set' && (
           <Settings
-            logs={logs} everything={{ logs, tasks, reviews, money, accounts }} email={session.user.email} departure={departure}
+            logs={logs} everything={{ logs, tasks, reviews, money, accounts, entries, settings }} email={session.user.email} departure={departure}
             lowEnergy={lowEnergy}
             setLowEnergy={changeLowEnergy}
             setDeparture={setDeparture}
             xpOverrides={xpOverrides} setXpValue={setXpValue} synced={settingsSynced}
+            settings={settings} saveSetting={persistSettings} focus={focus}
             onLogout={() => supabase.auth.signOut()}
           />
         )}
@@ -343,9 +385,10 @@ function Login({ supabase }) {
   );
 }
 
-function Home({ onOpen, logs, totals, lvl, todayXp, departure, today, loaded }) {
+function Home({ onOpen, focus, seasonStart, logs, totals, lvl, todayXp, departure, today, loaded }) {
   const days = daysBetween(today, departure);
-  const order = [...FOCUS, ...Object.keys(CATEGORIES).filter((k) => !FOCUS.includes(k))];
+  const order = [...focus, ...Object.keys(CATEGORIES).filter((k) => !focus.includes(k))];
+  const prog = seasonProgress(seasonStart, departure, today);
   return (
     <>
       <div className="row between">
@@ -356,12 +399,16 @@ function Home({ onOpen, logs, totals, lvl, todayXp, departure, today, loaded }) 
         <div className="level">
           <span className="num">{lvl.level}</span>
           <div>
-            <div style={{ fontFamily: 'var(--head)', fontSize: 20, textTransform: 'uppercase' }}>{globalRankName(lvl.level)}</div>
+            <div style={{ fontFamily: 'var(--head)', fontSize: 20, textTransform: 'uppercase' }}>{globalRankName(lvl.level)} · {titleForLevel(lvl.level)}</div>
             <div className="muted small">Hoy: +{todayXp} XP · racha {currentStreak(logs, today)}</div>
           </div>
         </div>
         <div className="bar" style={{ marginTop: 12 }}><i style={{ width: `${lvl.progress * 100}%`, background: 'var(--gold)' }} /></div>
         <div className="muted small" style={{ marginTop: 6 }}>Nivel global {lvl.level}{lvl.level < 100 ? ` · faltan ${lvl.pointsToNext.toFixed(1)} puntos para el siguiente` : ''}</div>
+      </div>
+      <div className="card" style={{ marginTop: 10 }}>
+        <div className="row between"><span className="muted small">Progreso de la temporada</span><b>{Math.round(prog * 100)}%</b></div>
+        <div className="bar" style={{ marginTop: 8 }}><i style={{ width: `${prog * 100}%`, background: 'var(--gold)' }} /></div>
       </div>
       <WeekBars logs={logs} today={today} />
       {!loaded && <p className="muted small">Cargando registros…</p>}
@@ -372,7 +419,7 @@ function Home({ onOpen, logs, totals, lvl, todayXp, departure, today, loaded }) 
           return (
             <button key={k} className="card cat" onClick={() => onOpen(k)} style={{ '--c': CATEGORIES[k].color, textAlign: 'left', width: '100%' }}>
               <div className="row between">
-                <span className="name">{CATEGORIES[k].label}{FOCUS.includes(k) ? ' ★' : ''}</span>
+                <span className="name">{CATEGORIES[k].label}{focus.includes(k) ? ' ★' : ''}</span>
                 <span className="rank">{r.name}</span>
               </div>
               <div className="bar" style={{ margin: '8px 0 6px' }}><i style={{ width: `${r.progress * 100}%`, background: CATEGORIES[k].color }} /></div>
@@ -519,7 +566,7 @@ function History({ logs, undo }) {
   );
 }
 
-function Settings({ logs, everything, email, departure, setDeparture, lowEnergy, setLowEnergy, xpOverrides, setXpValue, synced, onLogout }) {
+function Settings({ settings, saveSetting, focus, logs, everything, email, departure, setDeparture, lowEnergy, setLowEnergy, xpOverrides, setXpValue, synced, onLogout }) {
   function exportJson() {
     download(`level-up-${toDateString(new Date())}.json`, JSON.stringify({ exported_at: new Date().toISOString(), ...everything }, null, 2), 'application/json');
   }
@@ -538,6 +585,20 @@ function Settings({ logs, everything, email, departure, setDeparture, lowEnergy,
       <h2>Modo energía baja</h2>
       <button className={`chip${lowEnergy ? ' on' : ''}`} onClick={() => setLowEnergy(!lowEnergy)}>{lowEnergy ? 'Activado' : 'Desactivado'}</button>
       <p className="muted small">Muestra solo actividades livianas y pausa las misiones semanales. Úsalo en semanas pesadas, sin culpa.</p>
+      <h2>Categorías en foco</h2>
+      <p className="muted small">Van primero en Home y cuentan para la misión diaria de foco. Elige las que quieras (mínimo 1).</p>
+      <div className="chips">
+        {Object.entries(CATEGORIES).map(([k, c]) => (
+          <button key={k} className={`chip${focus.includes(k) ? ' on' : ''}`} onClick={() => {
+            const next = focus.includes(k) ? focus.filter((x) => x !== k) : [...focus, k];
+            if (next.length) saveSetting({ focus: next });
+          }}>{c.label}</button>
+        ))}
+      </div>
+      <h2>Temporada</h2>
+      <div className="muted small">Inicio de la temporada</div>
+      <input id="seasonStart" className="field" type="date" defaultValue={settings.seasonStart || '2026-12-15'} onBlur={(e) => e.target.value && saveSetting({ seasonStart: e.target.value })} />
+      <ActivityEditor settings={settings} saveSetting={saveSetting} />
       <h2>Valores de XP</h2>
       <p className="muted small">Cambian solo los registros nuevos; el historial conserva lo que valía cuando lo hiciste.</p>
       <div className="stack">
@@ -571,7 +632,7 @@ function Settings({ logs, everything, email, departure, setDeparture, lowEnergy,
   );
 }
 
-function CategoryDetail({ cat, logs, today, onBack }) {
+function CategoryDetail({ ctx, cat, logs, today, onBack }) {
   const c = CATEGORIES[cat];
   const st = useMemo(() => categoryStats(logs, cat, today), [logs, cat, today]);
   const r = rankForXp(st.total);
@@ -586,6 +647,7 @@ function CategoryDetail({ cat, logs, today, onBack }) {
         <div className="bar" style={{ margin: '8px 0' }}><i style={{ width: `${r.progress * 100}%`, background: c.color }} /></div>
         <div className="muted small">{r.next ? `${r.next.xp - r.xp} XP para ${r.next.name}` : 'Rango máximo'} · {st.count} registros · {st.activeDays} días activos</div>
       </div>
+      <CategoryPanels cat={cat} ctx={ctx} />
       <h2>Últimos 14 días</h2>
       <div className="card">
         <div className="row" style={{ alignItems: 'flex-end', height: 70, gap: 3 }}>
@@ -607,7 +669,7 @@ function CategoryDetail({ cat, logs, today, onBack }) {
   );
 }
 
-function Season({ logs, reviews, departure, today }) {
+function Season({ tasks, seasonStart, logs, reviews, departure, today }) {
   const sm = useMemo(() => seasonSummary(logs, today), [logs, today]);
   const days = daysBetween(today, departure);
   const rows = [
@@ -618,15 +680,21 @@ function Season({ logs, reviews, departure, today }) {
     ['Mejor racha', `${sm.bestStreak} días`],
     ['Días con actividad', sm.activeDays],
     ['Logros', `${sm.unlocked}/${sm.achievements}`],
+    ['Bosses vencidos', tasks.filter((t) => t.chain_key === 'boss' && t.done_at).length],
   ];
   return (
     <>
       <h1>Season 01</h1>
-      <p className="muted small">The Road to Ball State{days > 0 ? ` · faltan ${days} días` : ''}</p>
+      <p className="muted small">The Road to Ball State · desde {seasonStart}{days > 0 ? ` · faltan ${days} días` : ''}</p>
+      <p className="muted small">Título: <b>{titleForLevel(sm.level)}</b></p>
       <div className="card" style={{ marginTop: 10 }}>
         {rows.map(([k, v]) => (
           <div key={k} className="row between" style={{ padding: '6px 0' }}><span className="muted">{k}</span><b>{v}</b></div>
         ))}
+      </div>
+      <div className="card" style={{ marginTop: 10 }}>
+        <b>Season 02: Freshman Year</b>
+        <div className="muted small">Empieza cuando llegues a Ball State. Tu nivel, tus logros y tu historial pasan con tu perfil.</div>
       </div>
       <h2>Cómo te sentiste cada semana</h2>
       {reviews.length === 0 && <p className="muted small">Cuando hagas tu primera revisión semanal aparece aquí.</p>}
@@ -636,6 +704,43 @@ function Season({ logs, reviews, departure, today }) {
           <span><b>{r.satisfaction}/10</b>{r.next_step ? <span className="muted small"> · {r.next_step}</span> : null}</span>
         </div>
       ))}
+    </>
+  );
+}
+
+// Crear actividades propias o esconder las que no uses.
+function ActivityEditor({ settings, saveSetting }) {
+  const hidden = settings.hidden || [];
+  const custom = settings.custom || [];
+  const [label, setLabel] = useState('');
+  const [cat, setCat] = useState('lifestyle');
+  const [xp, setXp] = useState('15');
+
+  function add() {
+    const n = Math.max(1, Math.min(100, Math.round(Number(xp)) || 15));
+    saveSetting({ custom: [...custom, { key: `c_${Date.now()}`, label: label.trim(), category: cat, xp: n, maxPerDay: 1 }] });
+    setLabel('');
+  }
+
+  return (
+    <>
+      <h2>Actividades</h2>
+      <p className="muted small">Esconde las que no uses o crea las tuyas. Las actividades escondidas dejan de salir en Log; el historial no cambia.</p>
+      <div className="stack">
+        {[...ACTIVITIES, ...custom].map((a) => (
+          <label key={a.key} className="row between">
+            <span style={{ color: CATEGORIES[a.category].color }}>{a.label}{a.key.startsWith('c_') ? ' (tuya)' : ''}</span>
+            <input type="checkbox" checked={!hidden.includes(a.key)} style={{ width: 20, height: 20 }}
+              onChange={() => saveSetting({ hidden: hidden.includes(a.key) ? hidden.filter((x) => x !== a.key) : [...hidden, a.key] })} />
+          </label>
+        ))}
+      </div>
+      <div className="card stack" style={{ marginTop: 10 }}>
+        <input id="newact" className="field" placeholder="Nueva actividad (ej. Leer 30 minutos)" value={label} onChange={(e) => setLabel(e.target.value)} />
+        <div className="chips">{Object.entries(CATEGORIES).map(([k, c]) => <button key={k} className={`chip${cat === k ? ' on' : ''}`} onClick={() => setCat(k)}>{c.label}</button>)}</div>
+        <div className="row"><span className="muted small">XP</span><input id="newxp" className="field" type="number" min="1" max="100" value={xp} onChange={(e) => setXp(e.target.value)} style={{ width: 80 }} /></div>
+        <button className="btn" disabled={!label.trim()} onClick={add}>Crear actividad</button>
+      </div>
     </>
   );
 }

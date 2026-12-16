@@ -38,18 +38,20 @@ test('formato CLP', () => {
 
 import { netWorth, goalProgress } from '../lib/money.js';
 
-test('patrimonio neto: tengo menos debo, metas aparte', () => {
+test('patrimonio neto: tengo + me deben - debo, metas aparte', () => {
   const a = [
     { kind: 'asset', amount: 120000 },
     { kind: 'asset', amount: 30000 },
     { kind: 'debt', amount: 50000 },
+    { kind: 'owed', amount: 30000 },
     { kind: 'goal', amount: 80000, target: 400000 },
   ];
   const n = netWorth(a);
   assert.equal(n.assets, 150000);
   assert.equal(n.debts, 50000);
-  assert.equal(n.net, 100000);
-  assert.equal(goalProgress(a[3]), 0.2);
+  assert.equal(n.owed, 30000);
+  assert.equal(n.net, 130000);
+  assert.equal(goalProgress(a[4]), 0.2);
   assert.equal(goalProgress({ amount: 5, target: null }), 0);
   assert.equal(goalProgress({ amount: 900, target: 400 }), 1);
 });
