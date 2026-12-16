@@ -3,10 +3,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { getSupabase } from '../lib/supabase';
 import MissionsTab from './missions-tab';
+import MoneyTab from './money-tab';
+import { matchActivity } from '../lib/match';
 import { currentStreak } from '../lib/missions';
 import {
   ACTIVITIES, CATEGORIES, CUSTOM_LEVELS, FOCUS, activeLogs, categoryTotals, computeAward,
-  daysBetween, globalLevel, globalRankName, rankForXp, toDateString,
+  addDays, daysBetween, globalLevel, globalRankName, rankForXp, toDateString,
 } from '../lib/xp';
 
 const LOW_KEYS = ['sleep', 'rest', 'english', 'third_lang', 'ranked'];
@@ -17,6 +19,22 @@ const REASON_TEXT = {
   daily_cap: 'tope diario de la categoría (el exceso vale 25%)',
   retro: 'registro con más de 3 días de atraso (50%)',
 };
+
+const QUEUE_KEY = 'lvl_queue';
+function readQueue() {
+  try { return JSON.parse(window.localStorage.getItem(QUEUE_KEY) || '[]'); } catch { return []; }
+}
+function writeQueue(q) {
+  try { window.localStorage.setItem(QUEUE_KEY, JSON.stringify(q)); } catch {}
+}
+function newId() {
+  return window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID()
+    : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => { const r = Math.floor(Math.random() * 16); return (c === 'x' ? r : (r % 4) + 8).toString(16); });
+}
+// Un error de red no trae código de Postgres; los errores del servidor sí.
+function isOffline(error) {
+  return !error.code && /fetch|network|load failed|internet/i.test(error.message || '');
+}
 
 function formulaText(activity, award) {
   if (award.reasons.length === 0) return `${activity.xp} XP base`;
@@ -51,6 +69,9 @@ export default function Page() {
   const [tasks, setTasks] = useState([]);
   const [reviews, setReviews] = useState([]);
   const [lowEnergy, setLowEnergy] = useState(false);
+  const [money, setMoney] = useState([]);
+  const [moneyMissing, setMoneyMissing] = useState(false);
+  const [more, setMore] = useState('hist');
   const [tab, setTab] = useState('home');
   const [toast, setToast] = useState(null);
   const [confirm, setConfirm] = useState(null);
@@ -89,6 +110,8 @@ export default function Page() {
     if (!t.error) setTasks(t.data);
     const r = await supabase.from('reviews').select('*').order('week_start', { ascending: false }).range(0, 199);
     if (!r.error) setReviews(r.data);
+    const m = await supabase.from('money').select('*').order('occurred_on', { ascending: false }).range(0, 1999);
+    if (m.error) setMoneyMissing(true); else { setMoney(m.data); setMoneyMissing(false); }
   }, [supabase]);
 
   useEffect(() => { if (session) { loadLogs(); loadExtra(); } }, [session, loadLogs, loadExtra]);
@@ -108,13 +131,43 @@ export default function Page() {
   );
 
   // Inserta un registro y lo agrega a la lista. Devuelve la fila, o null si falló.
-  async function insertLog(row, okMsg) {
+  // Sin internet, el registro queda en el teléfono y se sube solo al volver la conexión.
+  async function insertLog(rawRow, okMsg) {
+    const row = { ...rawRow, id: newId() };
     const { data, error } = await supabase.from('logs').insert(row).select().single();
+    if (error && isOffline(error)) {
+      writeQueue([...readQueue(), row]);
+      const local = { ...row, user_id: session.user.id, created_at: new Date().toISOString(), undone_at: null, pending: true };
+      setLogs((prev) => [local, ...prev]);
+      setToast({ msg: `Sin internet: guardado en el teléfono, se sube solo. ${okMsg}`, undoId: row.id });
+      return local;
+    }
     if (error) { setToast({ msg: `No se guardó: ${error.message}`, err: true }); return null; }
     setLogs((prev) => [data, ...prev]);
     setToast({ msg: okMsg, undoId: data.id });
     return data;
   }
+
+  const flushQueue = useCallback(async () => {
+    if (!supabase) return;
+    let queue = readQueue();
+    if (queue.length === 0) return;
+    for (const row of queue) {
+      const { error } = await supabase.from('logs').insert(row);
+      if (error && isOffline(error)) return; // sigue sin conexión
+      if (!error || error.code === '23505') queue = queue.filter((r) => r.id !== row.id); // subido o ya existía
+      else queue = queue.filter((r) => r.id !== row.id); // rechazado por el servidor: no reintentar
+    }
+    writeQueue(queue);
+    await loadLogs();
+  }, [supabase, loadLogs]);
+
+  useEffect(() => {
+    if (!session) return undefined;
+    flushQueue();
+    window.addEventListener('online', flushQueue);
+    return () => window.removeEventListener('online', flushQueue);
+  }, [session, flushQueue]);
 
   async function save(activity, award, note, label) {
     setBusy(true);
@@ -145,6 +198,12 @@ export default function Page() {
 
   async function undo(id) {
     const stamp = new Date().toISOString();
+    if (readQueue().some((r) => r.id === id)) { // aún no subido: se descarta del teléfono
+      writeQueue(readQueue().filter((r) => r.id !== id));
+      setLogs((prev) => prev.filter((l) => l.id !== id));
+      setToast({ msg: 'Deshecho.' });
+      return;
+    }
     const { error } = await supabase.from('logs').update({ undone_at: stamp }).eq('id', id);
     if (error) { setToast({ msg: `No se pudo deshacer: ${error.message}`, err: true }); return; }
     setLogs((prev) => prev.map((l) => (l.id === id ? { ...l, undone_at: stamp } : l)));
@@ -166,10 +225,17 @@ export default function Page() {
             insertLog={insertLog} undo={undo} setToast={setToast} today={today} lowEnergy={lowEnergy}
           />
         )}
-        {tab === 'hist' && <History logs={logs} undo={undo} />}
-        {tab === 'set' && (
+        {tab === 'money' && <MoneyTab supabase={supabase} money={money} setMoney={setMoney} setToast={setToast} today={today} tableMissing={moneyMissing} />}
+        {tab === 'more' && (
+          <div className="chips" style={{ marginBottom: 12 }}>
+            <button className={`chip${more === 'hist' ? ' on' : ''}`} onClick={() => setMore('hist')}>Historial</button>
+            <button className={`chip${more === 'set' ? ' on' : ''}`} onClick={() => setMore('set')}>Ajustes</button>
+          </div>
+        )}
+        {tab === 'more' && more === 'hist' && <History logs={logs} undo={undo} />}
+        {tab === 'more' && more === 'set' && (
           <Settings
-            logs={logs} email={session.user.email} departure={departure}
+            logs={logs} everything={{ logs, tasks, reviews, money }} email={session.user.email} departure={departure}
             lowEnergy={lowEnergy}
             setLowEnergy={(v) => { setLowEnergy(v); try { window.localStorage.setItem('lvl_low', v ? '1' : '0'); } catch {} }}
             setDeparture={(v) => { setDeparture(v); try { window.localStorage.setItem('lvl_departure', v); } catch {} }}
@@ -196,7 +262,7 @@ export default function Page() {
 
       <nav className="nav">
         <div>
-          {[['home', 'Home'], ['log', 'Log'], ['mis', 'Misiones'], ['hist', 'Historial'], ['set', 'Ajustes']].map(([k, t]) => (
+          {[['home', 'Home'], ['log', 'Log'], ['mis', 'Misiones'], ['money', 'Dinero'], ['more', 'Más']].map(([k, t]) => (
             <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{t}</button>
           ))}
         </div>
@@ -254,6 +320,7 @@ function Home({ logs, totals, lvl, todayXp, departure, today, loaded }) {
         <div className="bar" style={{ marginTop: 12 }}><i style={{ width: `${lvl.progress * 100}%`, background: 'var(--gold)' }} /></div>
         <div className="muted small" style={{ marginTop: 6 }}>Nivel global {lvl.level}{lvl.level < 100 ? ` · faltan ${lvl.pointsToNext.toFixed(1)} puntos para el siguiente` : ''}</div>
       </div>
+      <WeekBars logs={logs} today={today} />
       {!loaded && <p className="muted small">Cargando registros…</p>}
       <h2>Categorías</h2>
       <div className="stack">
@@ -276,11 +343,43 @@ function Home({ logs, totals, lvl, todayXp, departure, today, loaded }) {
   );
 }
 
+function WeekBars({ logs, today }) {
+  const days = [];
+  for (let i = 6; i >= 0; i -= 1) days.push(addDays(today, -i));
+  const xp = days.map((d) => activeLogs(logs).filter((l) => l.occurred_on === d).reduce((sum, l) => sum + l.xp_awarded, 0));
+  const max = Math.max(60, ...xp);
+  return (
+    <div className="card" style={{ marginTop: 10 }}>
+      <div className="muted small" style={{ marginBottom: 8 }}>XP de los últimos 7 días: {xp.reduce((a, b) => a + b, 0)}</div>
+      <div className="row" style={{ alignItems: 'flex-end', height: 70, gap: 6 }}>
+        {days.map((d, i) => (
+          <div key={d} style={{ flex: 1, textAlign: 'center' }}>
+            <div style={{ height: Math.max(3, (xp[i] / max) * 56), background: d === today ? 'var(--gold)' : '#3a4757', borderRadius: 3 }} />
+            <div className="muted" style={{ fontSize: 10, marginTop: 3 }}>{['D', 'L', 'M', 'M', 'J', 'V', 'S'][new Date(`${d}T12:00:00`).getDay()]}</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function LogTab({ lowEnergy, log, busy, dateOn, setDateOn, today }) {
   const [custom, setCustom] = useState(false);
   const [cCat, setCCat] = useState('lifestyle');
   const [cLevel, setCLevel] = useState('medium');
   const [cNote, setCNote] = useState('');
+  const [free, setFree] = useState('');
+  const [freeMsg, setFreeMsg] = useState('');
+
+  function submitFree(e) {
+    e.preventDefault();
+    const key = matchActivity(free);
+    const act = ACTIVITIES.find((a) => a.key === key);
+    if (!act) { setFreeMsg('No entendí. Usa un botón o Custom.'); return; }
+    setFreeMsg('');
+    log(act, { note: free.trim() });
+    setFree('');
+  }
 
   function submitCustom() {
     const lv = CUSTOM_LEVELS.find((l) => l.key === cLevel);
@@ -299,6 +398,11 @@ function LogTab({ lowEnergy, log, busy, dateOn, setDateOn, today }) {
         <input id="day" className="field" type="date" max={today} value={dateOn} onChange={(e) => setDateOn(e.target.value || today)} style={{ width: 'auto', padding: 8 }} />
         {dateOn !== today && <button className="chip" onClick={() => setDateOn(today)}>Hoy</button>}
       </div>
+      <form className="row" onSubmit={submitFree} style={{ marginBottom: 12 }}>
+        <input id="free" className="field" placeholder="Escribe: hice gym, estudié chino…" value={free} onChange={(e) => setFree(e.target.value)} />
+        <button className="btn" disabled={!free.trim() || busy}>OK</button>
+      </form>
+      {freeMsg && <div className="err" style={{ marginBottom: 10 }}>{freeMsg}</div>}
       <div className="grid2">
         {(lowEnergy ? ACTIVITIES.filter((a) => LOW_KEYS.includes(a.key)) : ACTIVITIES).map((a) => (
           <button key={a.key} className="act" style={{ '--c': CATEGORIES[a.category].color }} disabled={busy} onClick={() => log(a)}>
@@ -365,9 +469,9 @@ function History({ logs, undo }) {
   );
 }
 
-function Settings({ logs, email, departure, setDeparture, lowEnergy, setLowEnergy, onLogout }) {
+function Settings({ logs, everything, email, departure, setDeparture, lowEnergy, setLowEnergy, onLogout }) {
   function exportJson() {
-    download(`level-up-${toDateString(new Date())}.json`, JSON.stringify(logs, null, 2), 'application/json');
+    download(`level-up-${toDateString(new Date())}.json`, JSON.stringify({ exported_at: new Date().toISOString(), ...everything }, null, 2), 'application/json');
   }
   function exportCsv() {
     const cols = ['occurred_on', 'created_at', 'activity_key', 'activity_label', 'category', 'xp_base', 'xp_awarded', 'formula', 'note', 'undone_at'];
