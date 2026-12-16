@@ -2,11 +2,14 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { getSupabase } from '../lib/supabase';
+import MissionsTab from './missions-tab';
+import { currentStreak } from '../lib/missions';
 import {
   ACTIVITIES, CATEGORIES, CUSTOM_LEVELS, FOCUS, activeLogs, categoryTotals, computeAward,
   daysBetween, globalLevel, globalRankName, rankForXp, toDateString,
 } from '../lib/xp';
 
+const LOW_KEYS = ['sleep', 'rest', 'english', 'third_lang', 'ranked'];
 const DEFAULT_DEPARTURE = '2027-08-23'; // sin confirmar: se cambia en Ajustes
 const REASON_TEXT = {
   limit_day: 'tope diario de la actividad',
@@ -45,6 +48,9 @@ export default function Page() {
   const [session, setSession] = useState(undefined); // undefined = cargando
   const [logs, setLogs] = useState([]);
   const [loaded, setLoaded] = useState(false);
+  const [tasks, setTasks] = useState([]);
+  const [reviews, setReviews] = useState([]);
+  const [lowEnergy, setLowEnergy] = useState(false);
   const [tab, setTab] = useState('home');
   const [toast, setToast] = useState(null);
   const [confirm, setConfirm] = useState(null);
@@ -52,7 +58,10 @@ export default function Page() {
   const [dateOn, setDateOn] = useState(toDateString(new Date()));
   const [departure, setDeparture] = useState(DEFAULT_DEPARTURE);
 
-  useEffect(() => { setDeparture(readStored('lvl_departure', DEFAULT_DEPARTURE)); }, []);
+  useEffect(() => {
+    setDeparture(readStored('lvl_departure', DEFAULT_DEPARTURE));
+    setLowEnergy(readStored('lvl_low', '') === '1');
+  }, []);
 
   useEffect(() => {
     if (!supabase) { setSession(null); return undefined; }
@@ -73,7 +82,16 @@ export default function Page() {
     setLoaded(true);
   }, [supabase]);
 
-  useEffect(() => { if (session) loadLogs(); }, [session, loadLogs]);
+  const loadExtra = useCallback(async () => {
+    if (!supabase) return;
+    const t = await supabase.from('tasks').select('*').order('created_at', { ascending: true }).range(0, 999);
+    // Si la tabla aún no existe (falta correr schema_002.sql) simplemente no hay cadenas.
+    if (!t.error) setTasks(t.data);
+    const r = await supabase.from('reviews').select('*').order('week_start', { ascending: false }).range(0, 199);
+    if (!r.error) setReviews(r.data);
+  }, [supabase]);
+
+  useEffect(() => { if (session) { loadLogs(); loadExtra(); } }, [session, loadLogs, loadExtra]);
 
   useEffect(() => {
     if (!toast) return undefined;
@@ -89,6 +107,15 @@ export default function Page() {
     [logs, today],
   );
 
+  // Inserta un registro y lo agrega a la lista. Devuelve la fila, o null si falló.
+  async function insertLog(row, okMsg) {
+    const { data, error } = await supabase.from('logs').insert(row).select().single();
+    if (error) { setToast({ msg: `No se guardó: ${error.message}`, err: true }); return null; }
+    setLogs((prev) => [data, ...prev]);
+    setToast({ msg: okMsg, undoId: data.id });
+    return data;
+  }
+
   async function save(activity, award, note, label) {
     setBusy(true);
     const row = {
@@ -101,14 +128,8 @@ export default function Page() {
       note: note || null,
       occurred_on: dateOn,
     };
-    const { data, error } = await supabase.from('logs').insert(row).select().single();
+    await insertLog(row, award.xp > 0 ? `+${award.xp} XP · ${row.activity_label}` : `Guardado con 0 XP · ${row.activity_label}`);
     setBusy(false);
-    if (error) { setToast({ msg: `No se guardó: ${error.message}`, err: true }); return; }
-    setLogs((prev) => [data, ...prev]);
-    setToast({
-      msg: award.xp > 0 ? `+${award.xp} XP · ${row.activity_label}` : `Guardado con 0 XP · ${row.activity_label}`,
-      undoId: data.id,
-    });
   }
 
   function log(activity, opts = {}) {
@@ -137,12 +158,20 @@ export default function Page() {
   return (
     <>
       <main className="app">
-        {tab === 'home' && <Home totals={totals} lvl={lvl} todayXp={todayXp} departure={departure} today={today} loaded={loaded} />}
-        {tab === 'log' && <LogTab log={log} busy={busy} dateOn={dateOn} setDateOn={setDateOn} today={today} />}
+        {tab === 'home' && <Home logs={logs} totals={totals} lvl={lvl} todayXp={todayXp} departure={departure} today={today} loaded={loaded} />}
+        {tab === 'log' && <LogTab lowEnergy={lowEnergy} log={log} busy={busy} dateOn={dateOn} setDateOn={setDateOn} today={today} />}
+        {tab === 'mis' && (
+          <MissionsTab
+            supabase={supabase} logs={logs} tasks={tasks} setTasks={setTasks} reviews={reviews} setReviews={setReviews}
+            insertLog={insertLog} undo={undo} setToast={setToast} today={today} lowEnergy={lowEnergy}
+          />
+        )}
         {tab === 'hist' && <History logs={logs} undo={undo} />}
         {tab === 'set' && (
           <Settings
             logs={logs} email={session.user.email} departure={departure}
+            lowEnergy={lowEnergy}
+            setLowEnergy={(v) => { setLowEnergy(v); try { window.localStorage.setItem('lvl_low', v ? '1' : '0'); } catch {} }}
             setDeparture={(v) => { setDeparture(v); try { window.localStorage.setItem('lvl_departure', v); } catch {} }}
             onLogout={() => supabase.auth.signOut()}
           />
@@ -167,7 +196,7 @@ export default function Page() {
 
       <nav className="nav">
         <div>
-          {[['home', 'Home'], ['log', 'Log'], ['hist', 'Historial'], ['set', 'Ajustes']].map(([k, t]) => (
+          {[['home', 'Home'], ['log', 'Log'], ['mis', 'Misiones'], ['hist', 'Historial'], ['set', 'Ajustes']].map(([k, t]) => (
             <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{t}</button>
           ))}
         </div>
@@ -205,7 +234,7 @@ function Login({ supabase }) {
   );
 }
 
-function Home({ totals, lvl, todayXp, departure, today, loaded }) {
+function Home({ logs, totals, lvl, todayXp, departure, today, loaded }) {
   const days = daysBetween(today, departure);
   const order = [...FOCUS, ...Object.keys(CATEGORIES).filter((k) => !FOCUS.includes(k))];
   return (
@@ -219,7 +248,7 @@ function Home({ totals, lvl, todayXp, departure, today, loaded }) {
           <span className="num">{lvl.level}</span>
           <div>
             <div style={{ fontFamily: 'var(--head)', fontSize: 20, textTransform: 'uppercase' }}>{globalRankName(lvl.level)}</div>
-            <div className="muted small">Hoy: +{todayXp} XP</div>
+            <div className="muted small">Hoy: +{todayXp} XP · racha {currentStreak(logs, today)}</div>
           </div>
         </div>
         <div className="bar" style={{ marginTop: 12 }}><i style={{ width: `${lvl.progress * 100}%`, background: 'var(--gold)' }} /></div>
@@ -247,7 +276,7 @@ function Home({ totals, lvl, todayXp, departure, today, loaded }) {
   );
 }
 
-function LogTab({ log, busy, dateOn, setDateOn, today }) {
+function LogTab({ lowEnergy, log, busy, dateOn, setDateOn, today }) {
   const [custom, setCustom] = useState(false);
   const [cCat, setCCat] = useState('lifestyle');
   const [cLevel, setCLevel] = useState('medium');
@@ -264,13 +293,14 @@ function LogTab({ log, busy, dateOn, setDateOn, today }) {
   return (
     <>
       <h1>Quick Log</h1>
+      {lowEnergy && <p className="muted small">Modo energía baja: solo lo liviano. Con una cosa chica ya cumples.</p>}
       <div className="row" style={{ margin: '12px 0' }}>
         <label className="muted small" htmlFor="day">Fecha</label>
         <input id="day" className="field" type="date" max={today} value={dateOn} onChange={(e) => setDateOn(e.target.value || today)} style={{ width: 'auto', padding: 8 }} />
         {dateOn !== today && <button className="chip" onClick={() => setDateOn(today)}>Hoy</button>}
       </div>
       <div className="grid2">
-        {ACTIVITIES.map((a) => (
+        {(lowEnergy ? ACTIVITIES.filter((a) => LOW_KEYS.includes(a.key)) : ACTIVITIES).map((a) => (
           <button key={a.key} className="act" style={{ '--c': CATEGORIES[a.category].color }} disabled={busy} onClick={() => log(a)}>
             <span className="t">{a.label}</span>
             <span className="x">{CATEGORIES[a.category].label} · +{a.xp}</span>
@@ -335,7 +365,7 @@ function History({ logs, undo }) {
   );
 }
 
-function Settings({ logs, email, departure, setDeparture, onLogout }) {
+function Settings({ logs, email, departure, setDeparture, lowEnergy, setLowEnergy, onLogout }) {
   function exportJson() {
     download(`level-up-${toDateString(new Date())}.json`, JSON.stringify(logs, null, 2), 'application/json');
   }
@@ -351,6 +381,9 @@ function Settings({ logs, email, departure, setDeparture, onLogout }) {
       <h2>Fecha de viaje</h2>
       <input id="departure" className="field" type="date" value={departure} onChange={(e) => e.target.value && setDeparture(e.target.value)} />
       <p className="muted small">Fecha de ejemplo: cámbiala por la real. Se guarda solo en este dispositivo.</p>
+      <h2>Modo energía baja</h2>
+      <button className={`chip${lowEnergy ? ' on' : ''}`} onClick={() => setLowEnergy(!lowEnergy)}>{lowEnergy ? 'Activado' : 'Desactivado'}</button>
+      <p className="muted small">Muestra solo actividades livianas y pausa las misiones semanales. Úsalo en semanas pesadas, sin culpa.</p>
       <h2>Tus datos</h2>
       <div className="grid2">
         <button className="btn ghost" onClick={exportJson}>Exportar JSON</button>
