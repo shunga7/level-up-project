@@ -36,3 +36,8 @@ create policy "logs_insert_own" on public.logs
 drop policy if exists "logs_update_own" on public.logs;
 create policy "logs_update_own" on public.logs
   for update to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid());
+
+-- Permisos de la tabla para usuarios con sesión iniciada.
+-- (Sin esto aparece "permission denied for table logs".)
+grant usage on schema public to authenticated;
+grant select, insert, update on public.logs to authenticated;
