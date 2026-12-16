@@ -7,7 +7,7 @@ function readGoal() {
   try { return Number(window.localStorage.getItem('lvl_goal')) || DEFAULT_GOAL; } catch { return DEFAULT_GOAL; }
 }
 
-export default function MoneyTab({ supabase, money, setMoney, setToast, today, tableMissing }) {
+export default function MoneyTab({ onGoal, supabase, money, setMoney, setToast, today, tableMissing }) {
   const [kind, setKind] = useState('income');
   const [amount, setAmount] = useState('');
   const [note, setNote] = useState('');
@@ -42,6 +42,7 @@ export default function MoneyTab({ supabase, money, setMoney, setToast, today, t
     const n = Number(v.replace(/[^\d]/g, ''));
     setGoal(n || DEFAULT_GOAL);
     try { window.localStorage.setItem('lvl_goal', String(n || DEFAULT_GOAL)); } catch {}
+    if (onGoal) onGoal(n || DEFAULT_GOAL);
   }
 
   return (
@@ -86,7 +87,7 @@ export default function MoneyTab({ supabase, money, setMoney, setToast, today, t
 
       <h2>Meta mensual</h2>
       <input id="goal" className="field" inputMode="numeric" defaultValue={goal} onBlur={(e) => changeGoal(e.target.value)} />
-      <p className="muted small">Se guarda solo en este dispositivo.</p>
+      <p className="muted small">Se sincroniza con tus otros dispositivos si corriste schema_004.sql.</p>
     </>
   );
 }

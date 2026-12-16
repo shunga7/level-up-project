@@ -78,6 +78,7 @@ function Chains({ supabase, tasks, setTasks, insertLog, undo, setToast, today })
   const [title, setTitle] = useState('');
   const [cat, setCat] = useState('lifestyle');
   const [busy, setBusy] = useState(false);
+  const [boss, setBoss] = useState(false);
 
   const chains = useMemo(() => {
     const map = new Map();
@@ -101,9 +102,10 @@ function Chains({ supabase, tasks, setTasks, insertLog, undo, setToast, today })
     const t = title.trim();
     if (!t) return;
     setBusy(true);
-    const pos = tasks.filter((x) => x.chain_key === 'sueltas').length;
+    const key = boss ? 'boss' : 'sueltas';
+    const pos = tasks.filter((x) => x.chain_key === key).length;
     const { data, error } = await supabase.from('tasks').insert({
-      chain_key: 'sueltas', chain_label: 'Tareas sueltas', category: cat, position: pos, title: t, xp: 20,
+      chain_key: key, chain_label: boss ? 'Bosses' : 'Tareas sueltas', category: cat, position: pos, title: t, xp: boss ? 250 : 20,
     }).select().single();
     setBusy(false);
     if (error) { setToast({ msg: `No se guardó: ${error.message}`, err: true }); return; }
@@ -174,7 +176,8 @@ function Chains({ supabase, tasks, setTasks, insertLog, undo, setToast, today })
               <button key={k} className={`chip${cat === k ? ' on' : ''}`} onClick={() => setCat(k)}>{c.label}</button>
             ))}
           </div>
-          <button className="btn" disabled={busy || !title.trim()} onClick={addLoose}>Agregar (20 XP al terminarla)</button>
+          <button className={`chip${boss ? ' on' : ''}`} onClick={() => setBoss(!boss)}>Boss: desafío grande (250 XP)</button>
+          <button className="btn" disabled={busy || !title.trim()} onClick={addLoose}>{boss ? 'Agregar boss' : 'Agregar (20 XP al terminarla)'}</button>
         </div>
       )}
     </>

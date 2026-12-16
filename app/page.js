@@ -1,10 +1,11 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getSupabase } from '../lib/supabase';
 import MissionsTab from './missions-tab';
 import MoneyTab from './money-tab';
 import { matchActivity } from '../lib/match';
+import { categoryStats, seasonSummary } from '../lib/stats';
 import { currentStreak } from '../lib/missions';
 import {
   ACTIVITIES, CATEGORIES, CUSTOM_LEVELS, FOCUS, activeLogs, categoryTotals, computeAward,
@@ -77,11 +78,42 @@ export default function Page() {
   const [confirm, setConfirm] = useState(null);
   const [busy, setBusy] = useState(false);
   const [dateOn, setDateOn] = useState(toDateString(new Date()));
-  const [departure, setDeparture] = useState(DEFAULT_DEPARTURE);
+  const [departure, setDepartureState] = useState(DEFAULT_DEPARTURE);
+  const [xpOverrides, setXpOverrides] = useState({});
+  const [settingsSynced, setSettingsSynced] = useState(true);
+  const [catView, setCatView] = useState(null);
+  const settingsRef = useRef({});
+
+  const activities = useMemo(() => ACTIVITIES.map((a) => ({ ...a, xp: xpOverrides[a.key] ?? a.xp })), [xpOverrides]);
+
+  // Guarda los ajustes en Supabase (sincroniza entre dispositivos) y en el teléfono.
+  async function persistSettings(patch) {
+    settingsRef.current = { ...settingsRef.current, ...patch };
+    try { window.localStorage.setItem('lvl_settings', JSON.stringify(settingsRef.current)); } catch {}
+    if (!supabase) return;
+    const { error } = await supabase.from('settings').upsert({ data: settingsRef.current, updated_at: new Date().toISOString() }, { onConflict: 'user_id' });
+    setSettingsSynced(!error);
+  }
+  function setDeparture(v) { setDepartureState(v); persistSettings({ departure: v }); }
+  function changeLowEnergy(v) { setLowEnergy(v); persistSettings({ low: v }); }
+  function setXpValue(key, value) {
+    const next = { ...xpOverrides };
+    if (value === null) delete next[key]; else next[key] = value;
+    setXpOverrides(next);
+    persistSettings({ xp: next });
+  }
+
+  function applySettings(d) {
+    settingsRef.current = d;
+    if (d.departure) setDepartureState(d.departure);
+    setLowEnergy(!!d.low);
+    setXpOverrides(d.xp || {});
+    if (d.goal) { try { window.localStorage.setItem('lvl_goal', String(d.goal)); } catch {} }
+  }
 
   useEffect(() => {
-    setDeparture(readStored('lvl_departure', DEFAULT_DEPARTURE));
-    setLowEnergy(readStored('lvl_low', '') === '1');
+    try { applySettings(JSON.parse(window.localStorage.getItem('lvl_settings') || '{}')); } catch {}
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -110,6 +142,9 @@ export default function Page() {
     if (!t.error) setTasks(t.data);
     const r = await supabase.from('reviews').select('*').order('week_start', { ascending: false }).range(0, 199);
     if (!r.error) setReviews(r.data);
+    const st = await supabase.from('settings').select('data').maybeSingle();
+    if (st.error) setSettingsSynced(false);
+    else if (st.data) { applySettings(st.data.data || {}); setSettingsSynced(true); }
     const m = await supabase.from('money').select('*').order('occurred_on', { ascending: false }).range(0, 1999);
     if (m.error) setMoneyMissing(true); else { setMoney(m.data); setMoneyMissing(false); }
   }, [supabase]);
@@ -217,28 +252,32 @@ export default function Page() {
   return (
     <>
       <main className="app">
-        {tab === 'home' && <Home logs={logs} totals={totals} lvl={lvl} todayXp={todayXp} departure={departure} today={today} loaded={loaded} />}
-        {tab === 'log' && <LogTab lowEnergy={lowEnergy} log={log} busy={busy} dateOn={dateOn} setDateOn={setDateOn} today={today} />}
+        {tab === 'home' && (catView ? <CategoryDetail cat={catView} logs={logs} today={today} onBack={() => setCatView(null)} />
+          : <Home logs={logs} totals={totals} lvl={lvl} todayXp={todayXp} departure={departure} today={today} loaded={loaded} onOpen={setCatView} />)}
+        {tab === 'log' && <LogTab activities={activities} lowEnergy={lowEnergy} log={log} busy={busy} dateOn={dateOn} setDateOn={setDateOn} today={today} />}
         {tab === 'mis' && (
           <MissionsTab
             supabase={supabase} logs={logs} tasks={tasks} setTasks={setTasks} reviews={reviews} setReviews={setReviews}
             insertLog={insertLog} undo={undo} setToast={setToast} today={today} lowEnergy={lowEnergy}
           />
         )}
-        {tab === 'money' && <MoneyTab supabase={supabase} money={money} setMoney={setMoney} setToast={setToast} today={today} tableMissing={moneyMissing} />}
+        {tab === 'money' && <MoneyTab onGoal={(n) => persistSettings({ goal: n })} supabase={supabase} money={money} setMoney={setMoney} setToast={setToast} today={today} tableMissing={moneyMissing} />}
         {tab === 'more' && (
           <div className="chips" style={{ marginBottom: 12 }}>
             <button className={`chip${more === 'hist' ? ' on' : ''}`} onClick={() => setMore('hist')}>Historial</button>
+            <button className={`chip${more === 'season' ? ' on' : ''}`} onClick={() => setMore('season')}>Temporada</button>
             <button className={`chip${more === 'set' ? ' on' : ''}`} onClick={() => setMore('set')}>Ajustes</button>
           </div>
         )}
         {tab === 'more' && more === 'hist' && <History logs={logs} undo={undo} />}
+        {tab === 'more' && more === 'season' && <Season logs={logs} reviews={reviews} departure={departure} today={today} />}
         {tab === 'more' && more === 'set' && (
           <Settings
             logs={logs} everything={{ logs, tasks, reviews, money }} email={session.user.email} departure={departure}
             lowEnergy={lowEnergy}
-            setLowEnergy={(v) => { setLowEnergy(v); try { window.localStorage.setItem('lvl_low', v ? '1' : '0'); } catch {} }}
-            setDeparture={(v) => { setDeparture(v); try { window.localStorage.setItem('lvl_departure', v); } catch {} }}
+            setLowEnergy={changeLowEnergy}
+            setDeparture={setDeparture}
+            xpOverrides={xpOverrides} setXpValue={setXpValue} synced={settingsSynced}
             onLogout={() => supabase.auth.signOut()}
           />
         )}
@@ -300,7 +339,7 @@ function Login({ supabase }) {
   );
 }
 
-function Home({ logs, totals, lvl, todayXp, departure, today, loaded }) {
+function Home({ onOpen, logs, totals, lvl, todayXp, departure, today, loaded }) {
   const days = daysBetween(today, departure);
   const order = [...FOCUS, ...Object.keys(CATEGORIES).filter((k) => !FOCUS.includes(k))];
   return (
@@ -327,14 +366,14 @@ function Home({ logs, totals, lvl, todayXp, departure, today, loaded }) {
         {order.map((k) => {
           const r = rankForXp(totals[k]);
           return (
-            <div key={k} className="card cat" style={{ '--c': CATEGORIES[k].color }}>
+            <button key={k} className="card cat" onClick={() => onOpen(k)} style={{ '--c': CATEGORIES[k].color, textAlign: 'left', width: '100%' }}>
               <div className="row between">
                 <span className="name">{CATEGORIES[k].label}{FOCUS.includes(k) ? ' ★' : ''}</span>
                 <span className="rank">{r.name}</span>
               </div>
               <div className="bar" style={{ margin: '8px 0 6px' }}><i style={{ width: `${r.progress * 100}%`, background: CATEGORIES[k].color }} /></div>
               <div className="muted small">{r.xp} XP{r.next ? ` · ${r.next.xp - r.xp} para ${r.next.name}` : ' · rango máximo'}</div>
-            </div>
+            </button>
           );
         })}
       </div>
@@ -363,7 +402,7 @@ function WeekBars({ logs, today }) {
   );
 }
 
-function LogTab({ lowEnergy, log, busy, dateOn, setDateOn, today }) {
+function LogTab({ activities, lowEnergy, log, busy, dateOn, setDateOn, today }) {
   const [custom, setCustom] = useState(false);
   const [cCat, setCCat] = useState('lifestyle');
   const [cLevel, setCLevel] = useState('medium');
@@ -374,7 +413,7 @@ function LogTab({ lowEnergy, log, busy, dateOn, setDateOn, today }) {
   function submitFree(e) {
     e.preventDefault();
     const key = matchActivity(free);
-    const act = ACTIVITIES.find((a) => a.key === key);
+    const act = activities.find((a) => a.key === key);
     if (!act) { setFreeMsg('No entendí. Usa un botón o Custom.'); return; }
     setFreeMsg('');
     log(act, { note: free.trim() });
@@ -404,7 +443,7 @@ function LogTab({ lowEnergy, log, busy, dateOn, setDateOn, today }) {
       </form>
       {freeMsg && <div className="err" style={{ marginBottom: 10 }}>{freeMsg}</div>}
       <div className="grid2">
-        {(lowEnergy ? ACTIVITIES.filter((a) => LOW_KEYS.includes(a.key)) : ACTIVITIES).map((a) => (
+        {(lowEnergy ? activities.filter((a) => LOW_KEYS.includes(a.key)) : activities).map((a) => (
           <button key={a.key} className="act" style={{ '--c': CATEGORIES[a.category].color }} disabled={busy} onClick={() => log(a)}>
             <span className="t">{a.label}</span>
             <span className="x">{CATEGORIES[a.category].label} · +{a.xp}</span>
@@ -437,16 +476,23 @@ function LogTab({ lowEnergy, log, busy, dateOn, setDateOn, today }) {
 }
 
 function History({ logs, undo }) {
+  const [filter, setFilter] = useState('all');
   const groups = useMemo(() => {
     const map = new Map();
-    logs.forEach((l) => { if (!map.has(l.occurred_on)) map.set(l.occurred_on, []); map.get(l.occurred_on).push(l); });
+    logs.filter((l) => filter === 'all' || l.category === filter).forEach((l) => { if (!map.has(l.occurred_on)) map.set(l.occurred_on, []); map.get(l.occurred_on).push(l); });
     return [...map.entries()];
-  }, [logs]);
+  }, [logs, filter]);
   const [open, setOpen] = useState(null);
 
   return (
     <>
       <h1>Historial</h1>
+      <div className="chips" style={{ margin: '10px 0' }}>
+        <button className={`chip${filter === 'all' ? ' on' : ''}`} onClick={() => setFilter('all')}>Todo</button>
+        {Object.entries(CATEGORIES).map(([k, c]) => (
+          <button key={k} className={`chip${filter === k ? ' on' : ''}`} onClick={() => setFilter(k)}>{c.label}</button>
+        ))}
+      </div>
       {groups.length === 0 && <p className="muted">Todavía no hay registros. Haz el primero en Log.</p>}
       {groups.map(([day, items]) => (
         <div key={day}>
@@ -469,7 +515,7 @@ function History({ logs, undo }) {
   );
 }
 
-function Settings({ logs, everything, email, departure, setDeparture, lowEnergy, setLowEnergy, onLogout }) {
+function Settings({ logs, everything, email, departure, setDeparture, lowEnergy, setLowEnergy, xpOverrides, setXpValue, synced, onLogout }) {
   function exportJson() {
     download(`level-up-${toDateString(new Date())}.json`, JSON.stringify({ exported_at: new Date().toISOString(), ...everything }, null, 2), 'application/json');
   }
@@ -488,6 +534,26 @@ function Settings({ logs, everything, email, departure, setDeparture, lowEnergy,
       <h2>Modo energía baja</h2>
       <button className={`chip${lowEnergy ? ' on' : ''}`} onClick={() => setLowEnergy(!lowEnergy)}>{lowEnergy ? 'Activado' : 'Desactivado'}</button>
       <p className="muted small">Muestra solo actividades livianas y pausa las misiones semanales. Úsalo en semanas pesadas, sin culpa.</p>
+      <h2>Valores de XP</h2>
+      <p className="muted small">Cambian solo los registros nuevos; el historial conserva lo que valía cuando lo hiciste.</p>
+      <div className="stack">
+        {ACTIVITIES.map((a) => (
+          <div key={a.key} className="row between">
+            <span style={{ color: CATEGORIES[a.category].color }}>{a.label}</span>
+            <span className="row">
+              <input id={`xp-${a.key}`} className="field" type="number" min="0" max="100" inputMode="numeric" style={{ width: 72, padding: 8 }}
+                defaultValue={xpOverrides[a.key] ?? a.xp}
+                onBlur={(e) => {
+                  const n = Math.max(0, Math.min(100, Math.round(Number(e.target.value))));
+                  if (Number.isNaN(n)) return;
+                  setXpValue(a.key, n === a.xp ? null : n);
+                }} />
+              {xpOverrides[a.key] !== undefined && <button className="lnk" style={{ background: 'none', border: 0, color: 'var(--muted)', textDecoration: 'underline' }} onClick={() => { setXpValue(a.key, null); const el = document.getElementById(`xp-${a.key}`); if (el) el.value = a.xp; }}>reset</button>}
+            </span>
+          </div>
+        ))}
+      </div>
+      {!synced && <p className="err small">Los ajustes se guardan solo en este dispositivo. Falta correr schema_004.sql en Supabase para sincronizarlos.</p>}
       <h2>Tus datos</h2>
       <div className="grid2">
         <button className="btn ghost" onClick={exportJson}>Exportar JSON</button>
@@ -497,6 +563,75 @@ function Settings({ logs, everything, email, departure, setDeparture, lowEnergy,
       <h2>Cuenta</h2>
       <p className="muted small">{email}</p>
       <button className="btn ghost" onClick={onLogout}>Cerrar sesión</button>
+    </>
+  );
+}
+
+function CategoryDetail({ cat, logs, today, onBack }) {
+  const c = CATEGORIES[cat];
+  const st = useMemo(() => categoryStats(logs, cat, today), [logs, cat, today]);
+  const r = rankForXp(st.total);
+  const max = Math.max(30, ...st.last14.map((d) => d.xp));
+  const recent = useMemo(() => activeLogs(logs).filter((l) => l.category === cat).slice(0, 8), [logs, cat]);
+  return (
+    <>
+      <button className="chip" onClick={onBack}>← Volver</button>
+      <h1 style={{ color: c.color, marginTop: 12 }}>{c.label}</h1>
+      <div className="card" style={{ marginTop: 10, borderLeft: `3px solid ${c.color}` }}>
+        <div className="row between"><b>{r.name}</b><span className="muted small">{r.xp} XP</span></div>
+        <div className="bar" style={{ margin: '8px 0' }}><i style={{ width: `${r.progress * 100}%`, background: c.color }} /></div>
+        <div className="muted small">{r.next ? `${r.next.xp - r.xp} XP para ${r.next.name}` : 'Rango máximo'} · {st.count} registros · {st.activeDays} días activos</div>
+      </div>
+      <h2>Últimos 14 días</h2>
+      <div className="card">
+        <div className="row" style={{ alignItems: 'flex-end', height: 70, gap: 3 }}>
+          {st.last14.map((d) => (
+            <div key={d.day} style={{ flex: 1, height: Math.max(3, (d.xp / max) * 64), background: d.xp ? c.color : '#2a3441', borderRadius: 2 }} title={`${d.day}: ${d.xp} XP`} />
+          ))}
+        </div>
+      </div>
+      <h2>Qué te da más XP</h2>
+      {st.activities.length === 0 && <p className="muted small">Todavía no hay registros en esta categoría.</p>}
+      {st.activities.map((a) => (
+        <div key={a.label} className="hist"><span>{a.label}</span><span className="muted small">{a.count}× · {a.xp} XP</span></div>
+      ))}
+      <h2>Reciente</h2>
+      {recent.map((l) => (
+        <div key={l.id} className="hist"><span>{l.activity_label}</span><span className="muted small">{l.occurred_on} · +{l.xp_awarded}</span></div>
+      ))}
+    </>
+  );
+}
+
+function Season({ logs, reviews, departure, today }) {
+  const sm = useMemo(() => seasonSummary(logs, today), [logs, today]);
+  const days = daysBetween(today, departure);
+  const rows = [
+    ['XP total', sm.totalXp],
+    ['Nivel global', sm.level],
+    ['Mejor rango', sm.bestRank],
+    ['Racha actual', `${sm.streak} días`],
+    ['Mejor racha', `${sm.bestStreak} días`],
+    ['Días con actividad', sm.activeDays],
+    ['Logros', `${sm.unlocked}/${sm.achievements}`],
+  ];
+  return (
+    <>
+      <h1>Season 01</h1>
+      <p className="muted small">The Road to Ball State{days > 0 ? ` · faltan ${days} días` : ''}</p>
+      <div className="card" style={{ marginTop: 10 }}>
+        {rows.map(([k, v]) => (
+          <div key={k} className="row between" style={{ padding: '6px 0' }}><span className="muted">{k}</span><b>{v}</b></div>
+        ))}
+      </div>
+      <h2>Cómo te sentiste cada semana</h2>
+      {reviews.length === 0 && <p className="muted small">Cuando hagas tu primera revisión semanal aparece aquí.</p>}
+      {reviews.slice(0, 10).map((r) => (
+        <div key={r.id} className="hist">
+          <span>{r.week_start}</span>
+          <span><b>{r.satisfaction}/10</b>{r.next_step ? <span className="muted small"> · {r.next_step}</span> : null}</span>
+        </div>
+      ))}
     </>
   );
 }
