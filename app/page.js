@@ -1,0 +1,365 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { getSupabase } from '../lib/supabase';
+import {
+  ACTIVITIES, CATEGORIES, CUSTOM_LEVELS, FOCUS, activeLogs, categoryTotals, computeAward,
+  daysBetween, globalLevel, globalRankName, rankForXp, toDateString,
+} from '../lib/xp';
+
+const DEFAULT_DEPARTURE = '2027-08-23'; // sin confirmar: se cambia en Ajustes
+const REASON_TEXT = {
+  limit_day: 'tope diario de la actividad',
+  limit_week: 'tope semanal de la actividad',
+  daily_cap: 'tope diario de la categoría (el exceso vale 25%)',
+  retro: 'registro con más de 3 días de atraso (50%)',
+};
+
+function formulaText(activity, award) {
+  if (award.reasons.length === 0) return `${activity.xp} XP base`;
+  return `${activity.xp} XP base → ${award.xp} XP: ${award.reasons.map((r) => REASON_TEXT[r] || r).join(', ')}`;
+}
+
+function readStored(key, fallback) {
+  try { return window.localStorage.getItem(key) || fallback; } catch { return fallback; }
+}
+
+function download(filename, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+function csvCell(v) {
+  const s = v === null || v === undefined ? '' : String(v);
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+export default function Page() {
+  const supabase = useMemo(() => getSupabase(), []);
+  const [session, setSession] = useState(undefined); // undefined = cargando
+  const [logs, setLogs] = useState([]);
+  const [loaded, setLoaded] = useState(false);
+  const [tab, setTab] = useState('home');
+  const [toast, setToast] = useState(null);
+  const [confirm, setConfirm] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [dateOn, setDateOn] = useState(toDateString(new Date()));
+  const [departure, setDeparture] = useState(DEFAULT_DEPARTURE);
+
+  useEffect(() => { setDeparture(readStored('lvl_departure', DEFAULT_DEPARTURE)); }, []);
+
+  useEffect(() => {
+    if (!supabase) { setSession(null); return undefined; }
+    supabase.auth.getSession().then(({ data }) => setSession(data.session));
+    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => setSession(s));
+    return () => sub.subscription.unsubscribe();
+  }, [supabase]);
+
+  const loadLogs = useCallback(async () => {
+    if (!supabase) return;
+    const { data, error } = await supabase
+      .from('logs').select('*')
+      .order('occurred_on', { ascending: false })
+      .order('created_at', { ascending: false })
+      .range(0, 4999);
+    if (error) { setToast({ msg: `No pude cargar tus registros: ${error.message}`, err: true }); return; }
+    setLogs(data);
+    setLoaded(true);
+  }, [supabase]);
+
+  useEffect(() => { if (session) loadLogs(); }, [session, loadLogs]);
+
+  useEffect(() => {
+    if (!toast) return undefined;
+    const t = setTimeout(() => setToast(null), toast.err ? 7000 : 6000);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  const today = toDateString(new Date());
+  const totals = useMemo(() => categoryTotals(logs), [logs]);
+  const lvl = useMemo(() => globalLevel(totals), [totals]);
+  const todayXp = useMemo(
+    () => activeLogs(logs).filter((l) => l.occurred_on === today).reduce((s, l) => s + l.xp_awarded, 0),
+    [logs, today],
+  );
+
+  async function save(activity, award, note, label) {
+    setBusy(true);
+    const row = {
+      activity_key: activity.key,
+      activity_label: label || activity.label,
+      category: activity.category,
+      xp_base: activity.xp,
+      xp_awarded: award.xp,
+      formula: formulaText(activity, award),
+      note: note || null,
+      occurred_on: dateOn,
+    };
+    const { data, error } = await supabase.from('logs').insert(row).select().single();
+    setBusy(false);
+    if (error) { setToast({ msg: `No se guardó: ${error.message}`, err: true }); return; }
+    setLogs((prev) => [data, ...prev]);
+    setToast({
+      msg: award.xp > 0 ? `+${award.xp} XP · ${row.activity_label}` : `Guardado con 0 XP · ${row.activity_label}`,
+      undoId: data.id,
+    });
+  }
+
+  function log(activity, opts = {}) {
+    if (busy) return;
+    const award = computeAward({ activity, logs, occurredOn: dateOn, today, now: new Date() });
+    if (award.invalid) { setToast({ msg: 'No se puede registrar en el futuro.', err: true }); return; }
+    if (award.needsConfirm && !opts.force) {
+      setConfirm({ activity, award, note: opts.note, label: opts.label });
+      return;
+    }
+    save(activity, award, opts.note, opts.label);
+  }
+
+  async function undo(id) {
+    const stamp = new Date().toISOString();
+    const { error } = await supabase.from('logs').update({ undone_at: stamp }).eq('id', id);
+    if (error) { setToast({ msg: `No se pudo deshacer: ${error.message}`, err: true }); return; }
+    setLogs((prev) => prev.map((l) => (l.id === id ? { ...l, undone_at: stamp } : l)));
+    setToast({ msg: 'Deshecho.' });
+  }
+
+  if (session === undefined) return <main className="app"><p className="muted">Cargando…</p></main>;
+  if (!supabase) return <main className="app"><h1>Falta configuración</h1><p className="muted">Faltan las variables NEXT_PUBLIC_SUPABASE_URL y NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY en Vercel.</p></main>;
+  if (!session) return <Login supabase={supabase} />;
+
+  return (
+    <>
+      <main className="app">
+        {tab === 'home' && <Home totals={totals} lvl={lvl} todayXp={todayXp} departure={departure} today={today} loaded={loaded} />}
+        {tab === 'log' && <LogTab log={log} busy={busy} dateOn={dateOn} setDateOn={setDateOn} today={today} />}
+        {tab === 'hist' && <History logs={logs} undo={undo} />}
+        {tab === 'set' && (
+          <Settings
+            logs={logs} email={session.user.email} departure={departure}
+            setDeparture={(v) => { setDeparture(v); try { window.localStorage.setItem('lvl_departure', v); } catch {} }}
+            onLogout={() => supabase.auth.signOut()}
+          />
+        )}
+      </main>
+
+      {confirm && (
+        <div className="toast" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+          <div>Ya registraste «{confirm.activity.label}» hace {confirm.award.minutesAgo} min. ¿Es otra vez?</div>
+          <div className="row" style={{ justifyContent: 'flex-end' }}>
+            <button onClick={() => setConfirm(null)}>Cancelar</button>
+            <button onClick={() => { const c = confirm; setConfirm(null); log(c.activity, { force: true, note: c.note, label: c.label }); }}>Registrar igual</button>
+          </div>
+        </div>
+      )}
+      {!confirm && toast && (
+        <div className={`toast${toast.err ? ' err' : ''}`}>
+          <span>{toast.msg}</span>
+          {toast.undoId && <button onClick={() => undo(toast.undoId)}>Deshacer</button>}
+        </div>
+      )}
+
+      <nav className="nav">
+        <div>
+          {[['home', 'Home'], ['log', 'Log'], ['hist', 'Historial'], ['set', 'Ajustes']].map(([k, t]) => (
+            <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{t}</button>
+          ))}
+        </div>
+      </nav>
+    </>
+  );
+}
+
+function Login({ supabase }) {
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function submit(e) {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    const { error: err } = await supabase.auth.signInWithPassword({ email, password });
+    setBusy(false);
+    if (err) setError(err.message);
+  }
+
+  return (
+    <main className="app">
+      <h1>Level Up</h1>
+      <p className="muted">The Road to Ball State · Season 01</p>
+      <form className="stack" onSubmit={submit} style={{ marginTop: 24 }}>
+        <input id="email" className="field" type="email" autoComplete="email" placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} required />
+        <input id="password" className="field" type="password" autoComplete="current-password" placeholder="Contraseña" value={password} onChange={(e) => setPassword(e.target.value)} required />
+        {error && <div className="err">{error}</div>}
+        <button className="btn" disabled={busy}>{busy ? 'Entrando…' : 'Entrar'}</button>
+      </form>
+    </main>
+  );
+}
+
+function Home({ totals, lvl, todayXp, departure, today, loaded }) {
+  const days = daysBetween(today, departure);
+  const order = [...FOCUS, ...Object.keys(CATEGORIES).filter((k) => !FOCUS.includes(k))];
+  return (
+    <>
+      <div className="row between">
+        <h1>Level Up</h1>
+        {days > 0 && <span className="muted small">{days} días para viajar</span>}
+      </div>
+      <div className="card" style={{ marginTop: 12 }}>
+        <div className="level">
+          <span className="num">{lvl.level}</span>
+          <div>
+            <div style={{ fontFamily: 'var(--head)', fontSize: 20, textTransform: 'uppercase' }}>{globalRankName(lvl.level)}</div>
+            <div className="muted small">Hoy: +{todayXp} XP</div>
+          </div>
+        </div>
+        <div className="bar" style={{ marginTop: 12 }}><i style={{ width: `${lvl.progress * 100}%`, background: 'var(--gold)' }} /></div>
+        <div className="muted small" style={{ marginTop: 6 }}>Nivel global {lvl.level}{lvl.level < 100 ? ` · faltan ${lvl.pointsToNext.toFixed(1)} puntos para el siguiente` : ''}</div>
+      </div>
+      {!loaded && <p className="muted small">Cargando registros…</p>}
+      <h2>Categorías</h2>
+      <div className="stack">
+        {order.map((k) => {
+          const r = rankForXp(totals[k]);
+          return (
+            <div key={k} className="card cat" style={{ '--c': CATEGORIES[k].color }}>
+              <div className="row between">
+                <span className="name">{CATEGORIES[k].label}{FOCUS.includes(k) ? ' ★' : ''}</span>
+                <span className="rank">{r.name}</span>
+              </div>
+              <div className="bar" style={{ margin: '8px 0 6px' }}><i style={{ width: `${r.progress * 100}%`, background: CATEGORIES[k].color }} /></div>
+              <div className="muted small">{r.xp} XP{r.next ? ` · ${r.next.xp - r.xp} para ${r.next.name}` : ' · rango máximo'}</div>
+            </div>
+          );
+        })}
+      </div>
+      <p className="muted small">★ categorías foco de estos primeros meses.</p>
+    </>
+  );
+}
+
+function LogTab({ log, busy, dateOn, setDateOn, today }) {
+  const [custom, setCustom] = useState(false);
+  const [cCat, setCCat] = useState('lifestyle');
+  const [cLevel, setCLevel] = useState('medium');
+  const [cNote, setCNote] = useState('');
+
+  function submitCustom() {
+    const lv = CUSTOM_LEVELS.find((l) => l.key === cLevel);
+    const label = cNote.trim() || 'Custom';
+    log({ key: `custom_${lv.key}`, label, category: cCat, xp: lv.xp }, { note: cNote.trim(), label });
+    setCNote('');
+    setCustom(false);
+  }
+
+  return (
+    <>
+      <h1>Quick Log</h1>
+      <div className="row" style={{ margin: '12px 0' }}>
+        <label className="muted small" htmlFor="day">Fecha</label>
+        <input id="day" className="field" type="date" max={today} value={dateOn} onChange={(e) => setDateOn(e.target.value || today)} style={{ width: 'auto', padding: 8 }} />
+        {dateOn !== today && <button className="chip" onClick={() => setDateOn(today)}>Hoy</button>}
+      </div>
+      <div className="grid2">
+        {ACTIVITIES.map((a) => (
+          <button key={a.key} className="act" style={{ '--c': CATEGORIES[a.category].color }} disabled={busy} onClick={() => log(a)}>
+            <span className="t">{a.label}</span>
+            <span className="x">{CATEGORIES[a.category].label} · +{a.xp}</span>
+          </button>
+        ))}
+        <button className="act" style={{ '--c': '#c8aa6e' }} onClick={() => setCustom((v) => !v)}>
+          <span className="t">Custom</span>
+          <span className="x">Otra cosa</span>
+        </button>
+      </div>
+      {custom && (
+        <div className="card stack" style={{ marginTop: 12 }}>
+          <input id="cnote" className="field" placeholder="¿Qué hiciste?" value={cNote} onChange={(e) => setCNote(e.target.value)} />
+          <div className="chips">
+            {Object.entries(CATEGORIES).map(([k, c]) => (
+              <button key={k} className={`chip${cCat === k ? ' on' : ''}`} onClick={() => setCCat(k)}>{c.label}</button>
+            ))}
+          </div>
+          <div className="chips">
+            {CUSTOM_LEVELS.map((l) => (
+              <button key={l.key} className={`chip${cLevel === l.key ? ' on' : ''}`} onClick={() => setCLevel(l.key)}>{l.label} · {l.xp} XP</button>
+            ))}
+          </div>
+          <button className="btn" disabled={busy || !cNote.trim()} onClick={submitCustom}>Registrar</button>
+        </div>
+      )}
+      <p className="muted small" style={{ marginTop: 16 }}>Hay topes diarios y semanales para que sumar XP signifique algo. Cada registro guarda cómo se calculó su XP; míralo en Historial.</p>
+    </>
+  );
+}
+
+function History({ logs, undo }) {
+  const groups = useMemo(() => {
+    const map = new Map();
+    logs.forEach((l) => { if (!map.has(l.occurred_on)) map.set(l.occurred_on, []); map.get(l.occurred_on).push(l); });
+    return [...map.entries()];
+  }, [logs]);
+  const [open, setOpen] = useState(null);
+
+  return (
+    <>
+      <h1>Historial</h1>
+      {groups.length === 0 && <p className="muted">Todavía no hay registros. Haz el primero en Log.</p>}
+      {groups.map(([day, items]) => (
+        <div key={day}>
+          <div className="day">{day} · {items.filter((l) => !l.undone_at).reduce((s, l) => s + l.xp_awarded, 0)} XP</div>
+          {items.map((l) => (
+            <div key={l.id}>
+              <div className={`hist${l.undone_at ? ' undone' : ''}`}>
+                <button style={{ background: 'none', border: 0, textAlign: 'left', padding: 0, flex: 1 }} onClick={() => setOpen(open === l.id ? null : l.id)}>
+                  <div style={{ fontWeight: 600 }}>{l.activity_label}</div>
+                  <div className="small" style={{ color: CATEGORIES[l.category]?.color }}>{CATEGORIES[l.category]?.label} · +{l.xp_awarded} XP</div>
+                </button>
+                {!l.undone_at && <button className="lnk" onClick={() => undo(l.id)}>deshacer</button>}
+              </div>
+              {open === l.id && <div className="muted small" style={{ padding: '6px 0 10px' }}>{l.formula}{l.note ? ` · «${l.note}»` : ''}</div>}
+            </div>
+          ))}
+        </div>
+      ))}
+    </>
+  );
+}
+
+function Settings({ logs, email, departure, setDeparture, onLogout }) {
+  function exportJson() {
+    download(`level-up-${toDateString(new Date())}.json`, JSON.stringify(logs, null, 2), 'application/json');
+  }
+  function exportCsv() {
+    const cols = ['occurred_on', 'created_at', 'activity_key', 'activity_label', 'category', 'xp_base', 'xp_awarded', 'formula', 'note', 'undone_at'];
+    const text = [cols.join(','), ...logs.map((l) => cols.map((c) => csvCell(l[c])).join(','))].join('\n');
+    download(`level-up-${toDateString(new Date())}.csv`, text, 'text/csv');
+  }
+
+  return (
+    <>
+      <h1>Ajustes</h1>
+      <h2>Fecha de viaje</h2>
+      <input id="departure" className="field" type="date" value={departure} onChange={(e) => e.target.value && setDeparture(e.target.value)} />
+      <p className="muted small">Fecha de ejemplo: cámbiala por la real. Se guarda solo en este dispositivo.</p>
+      <h2>Tus datos</h2>
+      <div className="grid2">
+        <button className="btn ghost" onClick={exportJson}>Exportar JSON</button>
+        <button className="btn ghost" onClick={exportCsv}>Exportar CSV</button>
+      </div>
+      <p className="muted small">{logs.length} registros en total, incluidos los deshechos.</p>
+      <h2>Cuenta</h2>
+      <p className="muted small">{email}</p>
+      <button className="btn ghost" onClick={onLogout}>Cerrar sesión</button>
+    </>
+  );
+}
