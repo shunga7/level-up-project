@@ -72,6 +72,8 @@ export default function Page() {
   const [lowEnergy, setLowEnergy] = useState(false);
   const [money, setMoney] = useState([]);
   const [moneyMissing, setMoneyMissing] = useState(false);
+  const [accounts, setAccounts] = useState([]);
+  const [accountsMissing, setAccountsMissing] = useState(false);
   const [more, setMore] = useState('hist');
   const [tab, setTab] = useState('home');
   const [toast, setToast] = useState(null);
@@ -145,6 +147,8 @@ export default function Page() {
     const st = await supabase.from('settings').select('data').maybeSingle();
     if (st.error) setSettingsSynced(false);
     else if (st.data) { applySettings(st.data.data || {}); setSettingsSynced(true); }
+    const ac = await supabase.from('accounts').select('*').order('created_at', { ascending: true }).range(0, 499);
+    if (ac.error) setAccountsMissing(true); else { setAccounts(ac.data); setAccountsMissing(false); }
     const m = await supabase.from('money').select('*').order('occurred_on', { ascending: false }).range(0, 1999);
     if (m.error) setMoneyMissing(true); else { setMoney(m.data); setMoneyMissing(false); }
   }, [supabase]);
@@ -261,7 +265,7 @@ export default function Page() {
             insertLog={insertLog} undo={undo} setToast={setToast} today={today} lowEnergy={lowEnergy}
           />
         )}
-        {tab === 'money' && <MoneyTab onGoal={(n) => persistSettings({ goal: n })} supabase={supabase} money={money} setMoney={setMoney} setToast={setToast} today={today} tableMissing={moneyMissing} />}
+        {tab === 'money' && <MoneyTab accounts={accounts} setAccounts={setAccounts} accountsMissing={accountsMissing} onGoal={(n) => persistSettings({ goal: n })} supabase={supabase} money={money} setMoney={setMoney} setToast={setToast} today={today} tableMissing={moneyMissing} />}
         {tab === 'more' && (
           <div className="chips" style={{ marginBottom: 12 }}>
             <button className={`chip${more === 'hist' ? ' on' : ''}`} onClick={() => setMore('hist')}>Historial</button>
@@ -273,7 +277,7 @@ export default function Page() {
         {tab === 'more' && more === 'season' && <Season logs={logs} reviews={reviews} departure={departure} today={today} />}
         {tab === 'more' && more === 'set' && (
           <Settings
-            logs={logs} everything={{ logs, tasks, reviews, money }} email={session.user.email} departure={departure}
+            logs={logs} everything={{ logs, tasks, reviews, money, accounts }} email={session.user.email} departure={departure}
             lowEnergy={lowEnergy}
             setLowEnergy={changeLowEnergy}
             setDeparture={setDeparture}

@@ -4,7 +4,7 @@ PWA personal de progresión (Next.js + Supabase). Quick Log con XP, rangos, hist
 
 ## Puesta en marcha
 1. Supabase > SQL Editor: pega y corre `supabase/schema.sql`.
-1b. Corre también `supabase/schema_002.sql` (cadenas y revisión), `schema_003.sql` (dinero) y `schema_004.sql` (ajustes sincronizados).
+1b. Corre también `supabase/schema_002.sql` (cadenas y revisión), `schema_003.sql` (dinero) `schema_004.sql` (ajustes sincronizados) y `schema_005.sql` (patrimonio y deudas).
 2. Supabase > Authentication > Users: crea tu usuario (email + contraseña). Luego desactiva "Allow new users to sign up".
 3. Vercel: importa este repo y agrega las variables `NEXT_PUBLIC_SUPABASE_URL` y `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` (ver `.env.example`).
 4. iPhone: abre la URL en Safari > Compartir > Añadir a pantalla de inicio.
