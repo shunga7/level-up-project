@@ -8,7 +8,7 @@ import { isSkillTask } from '../lib/skills';
 import { useTaskToggle } from './task-actions';
 
 export default function MissionsTab({
-  supabase, logs, tasks, setTasks, reviews, setReviews, insertLog, undo, setToast, today, lowEnergy, focus,
+  supabase, logs, tasks, setTasks, reviews, setReviews, insertLog, undo, setToast, today, lowEnergy, focus, light = [],
 }) {
   const ws = weekStart(today);
   const review = reviews.find((r) => r.week_start === ws);
@@ -18,8 +18,9 @@ export default function MissionsTab({
   const achievements = useMemo(() => achievementList(logs, today), [logs, today]);
   const streak = useMemo(() => currentStreak(logs, today), [logs, today]);
 
-  const daily = missions.filter((m) => m.period === 'day');
-  const weekly = lowEnergy || heavyWeek ? [] : missions.filter((m) => m.period === 'week');
+  const visible = missions.filter((m) => !light.includes(m.category));
+  const daily = visible.filter((m) => m.period === 'day');
+  const weekly = lowEnergy || heavyWeek ? [] : visible.filter((m) => m.period === 'week');
 
   function claim(m) {
     insertLog({

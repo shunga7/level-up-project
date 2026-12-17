@@ -7,10 +7,10 @@ import MoneyTab from './money-tab';
 import { matchActivity } from '../lib/match';
 import { categoryStats, seasonProgress, seasonSummary, titleForLevel } from '../lib/stats';
 import CategoryPanels from './panels';
-import { currentStreak } from '../lib/missions';
+import { currentStreak, missionList } from '../lib/missions';
 import {
   ACTIVITIES, CATEGORIES, CUSTOM_LEVELS, FOCUS, activeLogs, categoryTotals, computeAward,
-  addDays, daysBetween, globalLevel, globalRankName, rankForXp, toDateString,
+  addDays, daysBetween, globalLevel, globalRankName, rankForXp, toDateString, weekStart,
 } from '../lib/xp';
 
 const LOW_KEYS = ['sleep', 'rest', 'english', 'third_lang', 'ranked'];
@@ -222,6 +222,20 @@ export default function Page() {
     return () => window.removeEventListener('online', flushQueue);
   }, [session, flushQueue]);
 
+  // Enlaces rápidos: /?log=gym registra una actividad al abrir; /?tab=log abre esa pestaña.
+  // Sirve para un atajo de iOS que abre la app y registra en un toque.
+  const deepDone = useRef(false);
+  useEffect(() => {
+    if (!session || !loaded || deepDone.current) return;
+    deepDone.current = true;
+    const p = new URLSearchParams(window.location.search);
+    const key = p.get('log');
+    const t = p.get('tab');
+    if (t && ['home', 'log', 'mis', 'money', 'more'].includes(t)) setTab(t);
+    if (key) { setTab('log'); logActivity(key, {}); }
+    if (key || t) window.history.replaceState(null, '', window.location.pathname);
+  }, [session, loaded]); // eslint-disable-line react-hooks/exhaustive-deps
+
   async function addEntry(type, data) {
     const { data: row, error } = await supabase.from('entries').insert({ type, data, occurred_on: today }).select().single();
     if (error) { setToast({ msg: `No se guardó: ${error.message}`, err: true }); return null; }
@@ -298,12 +312,12 @@ export default function Page() {
               supabase, entries, addEntry, updateEntry, removeEntry, entriesMissing, logs, tasks, setTasks, settings, saveSetting: persistSettings,
               insertLog, undo, logActivity, setToast, today, money, accounts, reviews, rankIndex: rankForXp(totals[catView]).index,
             }} />
-          : <Home logs={logs} totals={totals} lvl={lvl} todayXp={todayXp} departure={departure} today={today} loaded={loaded} onOpen={setCatView} focus={focus} seasonStart={settings.seasonStart || '2026-12-15'} />)}
+          : <Home logs={logs} totals={totals} lvl={lvl} todayXp={todayXp} departure={departure} today={today} loaded={loaded} onOpen={setCatView} onGo={setTab} reviews={reviews} light={settings.light || []} focus={focus} seasonStart={settings.seasonStart || '2026-12-15'} />)}
         {tab === 'log' && <LogTab activities={activities} lowEnergy={lowEnergy} log={log} busy={busy} dateOn={dateOn} setDateOn={setDateOn} today={today} />}
         {tab === 'mis' && (
           <MissionsTab
             supabase={supabase} logs={logs} tasks={tasks} setTasks={setTasks} reviews={reviews} setReviews={setReviews}
-            insertLog={insertLog} undo={undo} setToast={setToast} today={today} lowEnergy={lowEnergy} focus={focus}
+            insertLog={insertLog} undo={undo} setToast={setToast} today={today} lowEnergy={lowEnergy} focus={focus} light={settings.light || []}
           />
         )}
         {tab === 'money' && <MoneyTab accounts={accounts} setAccounts={setAccounts} accountsMissing={accountsMissing} onGoal={(n) => persistSettings({ goal: n })} supabase={supabase} money={money} setMoney={setMoney} setToast={setToast} today={today} tableMissing={moneyMissing} />}
@@ -385,10 +399,13 @@ function Login({ supabase }) {
   );
 }
 
-function Home({ onOpen, focus, seasonStart, logs, totals, lvl, todayXp, departure, today, loaded }) {
+function Home({ onOpen, onGo, reviews, light, focus, seasonStart, logs, totals, lvl, todayXp, departure, today, loaded }) {
   const days = daysBetween(today, departure);
   const order = [...focus, ...Object.keys(CATEGORIES).filter((k) => !focus.includes(k))];
   const prog = seasonProgress(seasonStart, departure, today);
+  const dailies = missionList(logs, today, focus).filter((m) => m.period === 'day' && !light.includes(m.category));
+  const isSunday = new Date(`${today}T12:00:00`).getDay() === 0;
+  const needsReview = isSunday && !reviews.some((r) => r.week_start === weekStart(today));
   return (
     <>
       <div className="row between">
@@ -410,6 +427,21 @@ function Home({ onOpen, focus, seasonStart, logs, totals, lvl, todayXp, departur
         <div className="row between"><span className="muted small">Progreso de la temporada</span><b>{Math.round(prog * 100)}%</b></div>
         <div className="bar" style={{ marginTop: 8 }}><i style={{ width: `${prog * 100}%`, background: 'var(--gold)' }} /></div>
       </div>
+      {needsReview && (
+        <button className="card" style={{ width: '100%', textAlign: 'left', marginTop: 10, borderColor: 'var(--gold)' }} onClick={() => onGo('mis')}>
+          <b>Hoy es domingo: toca la revisión semanal</b>
+          <div className="muted small">Son 2 minutos y suma 30 XP.</div>
+        </button>
+      )}
+      <h2>Hoy</h2>
+      <div className="stack">
+        {dailies.map((m) => (
+          <button key={m.key} className="card cat" style={{ '--c': CATEGORIES[m.category].color, textAlign: 'left', width: '100%', opacity: m.claimed ? 0.5 : 1 }} onClick={() => onGo('mis')}>
+            <div className="row between"><span style={{ fontWeight: 600 }}>{m.label}</span><span className="small" style={{ color: 'var(--c)' }}>+{m.xp}</span></div>
+            <div className="muted small">{m.claimed ? 'Cobrada' : m.done ? 'Lista para cobrar' : `${m.progress}/${m.target}`}</div>
+          </button>
+        ))}
+      </div>
       <WeekBars logs={logs} today={today} />
       {!loaded && <p className="muted small">Cargando registros…</p>}
       <h2>Categorías</h2>
@@ -419,7 +451,7 @@ function Home({ onOpen, focus, seasonStart, logs, totals, lvl, todayXp, departur
           return (
             <button key={k} className="card cat" onClick={() => onOpen(k)} style={{ '--c': CATEGORIES[k].color, textAlign: 'left', width: '100%' }}>
               <div className="row between">
-                <span className="name">{CATEGORIES[k].label}{focus.includes(k) ? ' ★' : ''}</span>
+                <span className="name">{CATEGORIES[k].label}{focus.includes(k) ? ' ★' : ''}{light.includes(k) ? ' · ligero' : ''}</span>
                 <span className="rank">{r.name}</span>
               </div>
               <div className="bar" style={{ margin: '8px 0 6px' }}><i style={{ width: `${r.progress * 100}%`, background: CATEGORIES[k].color }} /></div>
@@ -642,6 +674,16 @@ function CategoryDetail({ ctx, cat, logs, today, onBack }) {
     <>
       <button className="chip" onClick={onBack}>← Volver</button>
       <h1 style={{ color: c.color, marginTop: 12 }}>{c.label}</h1>
+      {(() => {
+        const light = ctx.settings.light || [];
+        const on = light.includes(cat);
+        return (
+          <div style={{ marginTop: 8 }}>
+            <button className={`chip${on ? ' on' : ''}`} onClick={() => ctx.saveSetting({ light: on ? light.filter((x) => x !== cat) : [...light, cat] })}>Modo ligero: {on ? 'activado' : 'desactivado'}</button>
+            <div className="muted small" style={{ marginTop: 4 }}>Solo registro, sin presión: sus misiones se ocultan.</div>
+          </div>
+        );
+      })()}
       <div className="card" style={{ marginTop: 10, borderLeft: `3px solid ${c.color}` }}>
         <div className="row between"><b>{r.name}</b><span className="muted small">{r.xp} XP</span></div>
         <div className="bar" style={{ margin: '8px 0' }}><i style={{ width: `${r.progress * 100}%`, background: c.color }} /></div>
